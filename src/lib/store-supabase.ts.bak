@@ -1,0 +1,494 @@
+/**
+ * Supabase-backed data store — multi-user, row-level security
+ * Replaces the in-memory store for production multi-user support
+ */
+
+import { createClient } from '@/lib/supabase-server';
+import type {
+  Project,
+  Asset,
+  Screen,
+  AssetType,
+  CopyPlan,
+  AutoDesignSession,
+  CompetitorOverallStyle,
+  CompetitorScreenAnalysis,
+} from '@/lib/types';
+
+// ============================================================
+// Helper: get authenticated user id or throw
+// ============================================================
+async function getUserId(): Promise<string> {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) throw new Error('未登录');
+  return user.id;
+}
+
+function getSupabase() {
+  return createClient();
+}
+
+// ============================================================
+// Projects
+// ============================================================
+
+export async function getOrCreateDefaultProject(): Promise<Project> {
+  const userId = await getUserId();
+  const supabase = await getSupabase();
+
+  // Try to find existing project
+  const { data: existing } = await supabase
+    .from('projects')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (existing) return dbProjectToApp(existing);
+
+  // Create default project
+  const id = generateId();
+  const now = new Date().toISOString();
+  const newProject: Record<string, unknown> = {
+    id,
+    user_id: userId,
+    name: '我的项目',
+    product_name: null,
+    brand_name: null,
+    platform: 'JD',
+    aspect_ratio: '9:16',
+    screen_count: 10,
+    selling_points: null,
+    visual_keywords: null,
+    product_size: null,
+    material_craft: null,
+    target_audience: null,
+    product_identity_json: null,
+    style_lock_json: null,
+    scene_lock_json: null,
+    copy_plan_json: null,
+    first_screen_approved: false,
+    created_at: now,
+    updated_at: now,
+  };
+
+  const { data, error } = await supabase.from('projects').insert(newProject).select('*').single();
+  if (error) throw error;
+  return dbProjectToApp(data);
+}
+
+export async function getProject(projectId: string): Promise<Project | null> {
+  const supabase = await getSupabase();
+  const { data } = await supabase.from('projects').select('*').eq('id', projectId).maybeSingle();
+  return data ? dbProjectToApp(data) : null;
+}
+
+export async function updateProject(projectId: string, updates: Partial<Project>): Promise<Project> {
+  const supabase = await getSupabase();
+  const dbUpdates = appProjectToDb(updates);
+  dbUpdates.updated_at = new Date().toISOString();
+
+  const { data, error } = await supabase
+    .from('projects')
+    .update(dbUpdates)
+    .eq('id', projectId)
+    .select('*')
+    .single();
+  if (error) throw error;
+  return dbProjectToApp(data);
+}
+
+// ============================================================
+// Assets
+// ============================================================
+
+export async function getAssets(projectId: string): Promise<Asset[]> {
+  const supabase = await getSupabase();
+  const { data } = await supabase.from('assets').select('*').eq('project_id', projectId).order('created_at');
+  return (data || []).map(dbAssetToApp);
+}
+
+export async function addAsset(projectId: string, asset: Omit<Asset, 'id' | 'createdAt'>): Promise<Asset> {
+  const userId = await getUserId();
+  const supabase = await getSupabase();
+  const id = generateId();
+  const row = {
+    id,
+    project_id: projectId,
+    user_id: userId,
+    type: asset.type,
+    path: asset.path,
+    filename: asset.filename,
+    mime_type: asset.mimeType,
+    width: asset.width,
+    height: asset.height,
+    created_at: new Date().toISOString(),
+  };
+
+  const { data, error } = await supabase.from('assets').insert(row).select('*').single();
+  if (error) throw error;
+  return dbAssetToApp(data);
+}
+
+export async function deleteAsset(projectId: string, assetId: string): Promise<void> {
+  const supabase = await getSupabase();
+  // Get asset path first for storage cleanup
+  const { data: asset } = await supabase.from('assets').select('path').eq('id', assetId).maybeSingle();
+  if (asset?.path) {
+    // Try to delete from storage
+    const storagePath = asset.path.replace(/^\/uploads\//, '');
+    await supabase.storage.from('uploads').remove([storagePath]).catch(() => {});
+  }
+  await supabase.from('assets').delete().eq('id', assetId);
+}
+
+// ============================================================
+// Screens
+// ============================================================
+
+export async function getScreens(projectId: string): Promise<Screen[]> {
+  const supabase = await getSupabase();
+  const { data } = await supabase.from('screens').select('*').eq('project_id', projectId).order('index');
+  return (data || []).map(dbScreenToApp);
+}
+
+export async function ensureScreens(projectId: string, count: number): Promise<Screen[]> {
+  const userId = await getUserId();
+  const supabase = await getSupabase();
+  const existing = await getScreens(projectId);
+
+  if (existing.length >= count) return existing;
+
+  // Create missing screens
+  const toCreate = [];
+  for (let i = existing.length; i < count; i++) {
+    toCreate.push({
+      id: generateId(),
+      project_id: projectId,
+      user_id: userId,
+      index: i,
+      screen_type: i === 0 ? 'FIRST_SCREEN' : i === count - 1 ? 'MAIN_IMAGE' : 'DETAIL_SCREEN',
+      status: 'PENDING',
+      headline: null,
+      subheadline: null,
+      body_copy: null,
+      bullets: null,
+      visual_strategy: null,
+      visual_direction: null,
+      scene_hint: null,
+      clean_prompt: null,
+      clean_prompt_no_text: null,
+      generated_image_url: null,
+      generated_image_no_text_url: null,
+      reference_options: null,
+      custom_reference_path: null,
+      fabe_link: null,
+      emotion_goal: null,
+      screen_role: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    });
+  }
+
+  const { data, error } = await supabase.from('screens').insert(toCreate).select('*');
+  if (error) throw error;
+
+  // Update total screen count on project
+  await supabase.from('projects').update({ screen_count: count, updated_at: new Date().toISOString() }).eq('id', projectId);
+
+  return [...existing, ...(data || []).map(dbScreenToApp)];
+}
+
+export async function updateScreen(screenId: string, updates: Partial<Screen>): Promise<Screen> {
+  const supabase = await getSupabase();
+  const dbUpdates = appScreenToDb(updates);
+  dbUpdates.updated_at = new Date().toISOString();
+
+  const { data, error } = await supabase.from('screens').update(dbUpdates).eq('id', screenId).select('*').single();
+  if (error) throw error;
+  return dbScreenToApp(data);
+}
+
+export async function updateScreenByIndex(projectId: string, index: number, updates: Partial<Screen>): Promise<Screen | null> {
+  const supabase = await getSupabase();
+  const dbUpdates = appScreenToDb(updates);
+  dbUpdates.updated_at = new Date().toISOString();
+
+  const { data, error } = await supabase
+    .from('screens')
+    .update(dbUpdates)
+    .eq('project_id', projectId)
+    .eq('index', index)
+    .select('*')
+    .maybeSingle();
+  if (error) throw error;
+  return data ? dbScreenToApp(data) : null;
+}
+
+// ============================================================
+// Auto Design Sessions
+// ============================================================
+
+export async function getAutoDesignSession(projectId: string): Promise<AutoDesignSession | null> {
+  const supabase = await getSupabase();
+  const { data } = await supabase.from('auto_design_sessions').select('*').eq('project_id', projectId).maybeSingle();
+  return data ? dbAutoDesignToApp(data) : null;
+}
+
+export async function setAutoDesignSession(projectId: string, session: AutoDesignSession): Promise<void> {
+  const userId = await getUserId();
+  const supabase = await getSupabase();
+  const row = {
+    id: session.id || generateId(),
+    project_id: projectId,
+    user_id: userId,
+    competitor_image_paths: session.competitorImagePaths,
+    product_image_paths: session.productImagePaths,
+    detail_page_count: session.detailPageCount,
+    analyses: session.analyses,
+    overall_style: session.overallStyle,
+    recognized_product: session.recognizedProduct,
+    generated_image_urls: session.generatedImageUrls,
+    product_name: session.productName,
+    selling_points: session.sellingPoints,
+    updated_at: new Date().toISOString(),
+  };
+
+  const { error } = await supabase.from('auto_design_sessions').upsert(row, { onConflict: 'id' });
+  if (error) throw error;
+}
+
+export async function updateAutoDesignSession(projectId: string, updates: Partial<AutoDesignSession>): Promise<void> {
+  const supabase = await getSupabase();
+  const dbUpdates: Record<string, unknown> = { updated_at: new Date().toISOString() };
+
+  if (updates.analyses !== undefined) dbUpdates.analyses = updates.analyses;
+  if (updates.overallStyle !== undefined) dbUpdates.overall_style = updates.overallStyle;
+  if (updates.recognizedProduct !== undefined) dbUpdates.recognized_product = updates.recognizedProduct;
+  if (updates.generatedImageUrls !== undefined) dbUpdates.generated_image_urls = updates.generatedImageUrls;
+  if (updates.competitorImagePaths !== undefined) dbUpdates.competitor_image_paths = updates.competitorImagePaths;
+  if (updates.productImagePaths !== undefined) dbUpdates.product_image_paths = updates.productImagePaths;
+
+  const { error } = await supabase.from('auto_design_sessions').update(dbUpdates).eq('project_id', projectId);
+  if (error) throw error;
+}
+
+// ============================================================
+// File Upload to Supabase Storage
+// ============================================================
+
+export async function uploadFileToStorage(
+  file: File | Buffer,
+  projectId: string,
+  filename: string,
+  contentType: string,
+): Promise<string> {
+  const userId = await getUserId();
+  const supabase = await getSupabase();
+  const storagePath = `${userId}/${projectId}/${filename}`;
+
+  const { error } = await supabase.storage
+    .from('uploads')
+    .upload(storagePath, file, { contentType, upsert: true });
+
+  if (error) throw error;
+
+  const { data: { publicUrl } } = supabase.storage.from('uploads').getPublicUrl(storagePath);
+  return publicUrl;
+}
+
+export async function uploadFileToStorageFromArrayBuffer(
+  buffer: ArrayBuffer,
+  projectId: string,
+  filename: string,
+  contentType: string,
+): Promise<string> {
+  const userId = await getUserId();
+  const supabase = await getSupabase();
+  const storagePath = `${userId}/${projectId}/${filename}`;
+
+  const { error } = await supabase.storage
+    .from('uploads')
+    .upload(storagePath, buffer, { contentType, upsert: true });
+
+  if (error) throw error;
+
+  const { data: { publicUrl } } = supabase.storage.from('uploads').getPublicUrl(storagePath);
+  return publicUrl;
+}
+
+// ============================================================
+// Snapshots (simplified — stored as project copy_plan_json update)
+// ============================================================
+
+export async function saveSnapshot(projectId: string, label: string): Promise<void> {
+  // For now, snapshots are handled by copying project state into copy_plan_json
+  // This is a simplified approach; a full implementation would have a separate table
+  const project = await getProject(projectId);
+  if (!project) return;
+  // Already saved via copy_plan_json updates
+}
+
+// ============================================================
+// Helpers: DB ↔ App mapping
+// ============================================================
+
+function dbProjectToApp(row: Record<string, unknown>): Project {
+  return {
+    id: row.id as string,
+    name: row.name as string,
+    productName: (row.product_name as string) || '',
+    brandName: (row.brand_name as string) || '',
+    platform: (row.platform as string) || 'JD',
+    aspectRatio: (row.aspect_ratio as string) || '9:16',
+    screenCount: (row.screen_count as number) || 10,
+    sellingPoints: (row.selling_points as string) || '',
+    visualKeywords: row.visual_keywords as string[] || [],
+    productSize: (row.product_size as string) || '',
+    materialCraft: (row.material_craft as string) || '',
+    targetAudience: (row.target_audience as string) || '',
+    productImages: [],
+    packagingImages: [],
+    competitorImages: [],
+    modelReferenceImages: [],
+    productIdentityJson: row.product_identity_json as string || '',
+    styleLockJson: row.style_lock_json as string || '',
+    sceneLockJson: row.scene_lock_json as string || '',
+    copyPlanJson: row.copy_plan_json as string || '',
+    firstScreenApproved: (row.first_screen_approved as boolean) || false,
+    createdAt: row.created_at as string,
+    updatedAt: row.updated_at as string,
+  };
+}
+
+function appProjectToDb(updates: Partial<Project>): Record<string, unknown> {
+  const mapping: Record<string, string> = {
+    productName: 'product_name',
+    brandName: 'brand_name',
+    platform: 'platform',
+    aspectRatio: 'aspect_ratio',
+    screenCount: 'screen_count',
+    sellingPoints: 'selling_points',
+    visualKeywords: 'visual_keywords',
+    productSize: 'product_size',
+    materialCraft: 'material_craft',
+    targetAudience: 'target_audience',
+    productIdentityJson: 'product_identity_json',
+    styleLockJson: 'style_lock_json',
+    sceneLockJson: 'scene_lock_json',
+    copyPlanJson: 'copy_plan_json',
+    firstScreenApproved: 'first_screen_approved',
+    name: 'name',
+  };
+
+  const result: Record<string, unknown> = {};
+  for (const [appKey, dbKey] of Object.entries(mapping)) {
+    if ((updates as Record<string, unknown>)[appKey] !== undefined) {
+      result[dbKey] = (updates as Record<string, unknown>)[appKey];
+    }
+  }
+  return result;
+}
+
+function dbAssetToApp(row: Record<string, unknown>): Asset {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    type: row.type as AssetType,
+    path: row.path as string,
+    filename: (row.filename as string) || '',
+    mimeType: (row.mime_type as string) || '',
+    width: (row.width as number) || 0,
+    height: (row.height as number) || 0,
+    createdAt: row.created_at as string,
+  };
+}
+
+function dbScreenToApp(row: Record<string, unknown>): Screen {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    index: row.index as number,
+    screenType: (row.screen_type as string) || 'DETAIL_SCREEN',
+    status: (row.status as string) || 'PENDING',
+    headline: (row.headline as string) || '',
+    subheadline: (row.subheadline as string) || '',
+    bodyCopy: (row.body_copy as string) || '',
+    bullets: row.bullets as string[] || [],
+    visualStrategy: (row.visual_strategy as string) || '',
+    visualDirection: (row.visual_direction as string) || '',
+    sceneHint: (row.scene_hint as string) || '',
+    cleanPrompt: (row.clean_prompt as string) || '',
+    cleanPromptNoText: (row.clean_prompt_no_text as string) || '',
+    generatedImageUrl: (row.generated_image_url as string) || '',
+    generatedImageNoTextUrl: (row.generated_image_no_text_url as string) || '',
+    referenceOptions: (row.reference_options as Record<string, unknown>) || {},
+    customReferencePath: (row.custom_reference_path as string) || null,
+    fabeLink: (row.fabe_link as string) || '',
+    emotionGoal: (row.emotion_goal as string) || '',
+    screenRole: (row.screen_role as string) || '',
+  };
+}
+
+function appScreenToDb(updates: Partial<Screen>): Record<string, unknown> {
+  const mapping: Record<string, string> = {
+    screenType: 'screen_type',
+    status: 'status',
+    headline: 'headline',
+    subheadline: 'subheadline',
+    bodyCopy: 'body_copy',
+    bullets: 'bullets',
+    visualStrategy: 'visual_strategy',
+    visualDirection: 'visual_direction',
+    sceneHint: 'scene_hint',
+    cleanPrompt: 'clean_prompt',
+    cleanPromptNoText: 'clean_prompt_no_text',
+    generatedImageUrl: 'generated_image_url',
+    generatedImageNoTextUrl: 'generated_image_no_text_url',
+    referenceOptions: 'reference_options',
+    customReferencePath: 'custom_reference_path',
+    fabeLink: 'fabe_link',
+    emotionGoal: 'emotion_goal',
+    screenRole: 'screen_role',
+  };
+
+  const result: Record<string, unknown> = {};
+  for (const [appKey, dbKey] of Object.entries(mapping)) {
+    if ((updates as Record<string, unknown>)[appKey] !== undefined) {
+      result[dbKey] = (updates as Record<string, unknown>)[appKey];
+    }
+  }
+  return result;
+}
+
+function dbAutoDesignToApp(row: Record<string, unknown>): AutoDesignSession {
+  return {
+    id: row.id as string,
+    projectId: row.project_id as string,
+    competitorImagePaths: (row.competitor_image_paths as string[]) || [],
+    productImagePaths: (row.product_image_paths as string[]) || [],
+    detailPageCount: (row.detail_page_count as number) || 5,
+    analyses: (row.analyses as CompetitorScreenAnalysis[]) || [],
+    overallStyle: (row.overall_style as CompetitorOverallStyle) || null,
+    recognizedProduct: (row.recognized_product as { productName: string; sellingPoints: string }) || null,
+    generatedImageUrls: (row.generated_image_urls as string[]) || [],
+    productName: (row.product_name as string) || '',
+    sellingPoints: (row.selling_points as string) || '',
+  };
+}
+
+// ============================================================
+// ID generation
+// ============================================================
+function generateId(): string {
+  return Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
+}
+
+// ============================================================
+// Members (placeholder — return empty for now)
+// ============================================================
+export function getMembers() {
+  return [];
+}
